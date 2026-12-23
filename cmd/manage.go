@@ -11,13 +11,18 @@ import (
 	"github.com/gomaja-labs/go-uicc/bertlv"
 )
 
-// DeleteMode selects the reach of a card content deletion (§11.2.2.2).
+// DeleteMode selects the reach of a card content deletion (GPCS §11.2.2.2).
+// ObjectOnly and Related are defined in v2.3.1 table 11-22.
 type DeleteMode byte
 
 const (
-	ObjectOnly  DeleteMode = 0
-	Related     DeleteMode = 0x80
-	Hierarchy   DeleteMode = 0x40
+	ObjectOnly DeleteMode = 0
+	Related    DeleteMode = 0x80
+	// Hierarchy requests cumulative deletion (GPCS review v2.3.1.49
+	// table 11-22). A base v2.3.1 card ignores this bit and sees ObjectOnly.
+	Hierarchy DeleteMode = 0x40
+	// SelfRemoval requests Security Domain self-removal (GPCS review v2.3.1.49
+	// table 11-22). A base v2.3.1 card ignores this bit and sees ObjectOnly.
 	SelfRemoval DeleteMode = 0x20
 )
 

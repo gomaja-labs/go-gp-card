@@ -5,9 +5,12 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gomaja-labs/go-uicc/apdu"
+	"github.com/gomaja-labs/go-uicc/card"
+	"github.com/gomaja-labs/go-uicc/sim"
 )
 
 type openTransport func(context.Context, apdu.Command) (apdu.Response, error)
@@ -118,4 +121,79 @@ func TestOpenCancellation(t *testing.T) {
 	if err := s.Open(t.Context(), nil); !errors.Is(err, ErrState) {
 		t.Fatal(err)
 	}
+}
+
+func TestOpenReservationTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := new(openEngine)
+		s := New(e, 0, 1, 8, 16, 3)
+		session := card.NewSession(sim.New(), card.Options{})
+		err := session.Reserve(t.Context(), func(card.Transmitter) error {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			return s.Open(ctx, session)
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || s.stage != initial || e.wiped || s.host != nil {
+			t.Fatalf("wait consumed handshake: stage=%d wiped=%t err=%v", s.stage, e.wiped, err)
+		}
+		s.Zero()
+	})
+}
+
+func TestTransportPanicClosesSession(t *testing.T) {
+	for _, opening := range []bool{true, false} {
+		tx := openTransport(func(context.Context, apdu.Command) (apdu.Response, error) {
+			panic("transport")
+		})
+		var s *Channel
+		var e *testEngine
+		func() {
+			defer func() {
+				if recover() != "transport" {
+					t.Fatal("lost transport panic")
+				}
+			}()
+			if opening {
+				engine := new(openEngine)
+				e = &engine.testEngine
+				s = New(engine, 0, 1, 8, 16, 3)
+				_ = s.Open(t.Context(), tx)
+			} else {
+				s, e = ready(t, 0)
+				_, _ = s.Transmit(t.Context(), tx, apdu.Command{CLA: 0x90, Data: make([]byte, 8)}, 0)
+			}
+		}()
+		if !e.wiped || s.engine != nil || s.host != nil || s.cancel != nil || s.stage != closed {
+			t.Errorf("opening=%t, wiped=%t, stage=%d", opening, e.wiped, s.stage)
+		}
+	}
+}
+
+func TestReservationRechecksStage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := ready(t, 0)
+		session := card.NewSession(sim.New(), card.Options{})
+		done := make(chan error, 1)
+		c := apdu.Command{CLA: 0x90, Data: make([]byte, 8)}
+		err := session.Reserve(t.Context(), func(card.Transmitter) error {
+			go func() {
+				_, err := s.Transmit(t.Context(), session, c, 0)
+				done <- err
+			}()
+			synctest.Wait()
+			// A manual exchange can take the channel while the card is busy.
+			_, err := s.Wrap(c)
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrState) {
+			t.Fatal("pending command overwritten", err)
+		}
+		if _, err := s.Unwrap(ok); err != nil {
+			t.Fatal(err)
+		}
+		s.Zero()
+	})
 }

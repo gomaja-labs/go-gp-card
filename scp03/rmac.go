@@ -92,12 +92,16 @@ func (e *engine) Verify(r apdu.Response) (apdu.Response, error) {
 	}
 	if e.next != e.extra {
 		switch {
-		case out.SW != apdu.SWSuccess:
-			e.next = e.extra
-		case len(out.Data) != 0:
+		case out.SW == apdu.SWSuccess:
+			if len(out.Data) != 0 {
+				return apdu.Response{}, ErrResponse
+			}
+			e.extra = e.next
+		case e.next != 0 && (out.SW.Success() || out.SW.SW1() == 0x62 || out.SW.SW1() == 0x63):
+			// BEGIN may have activated response protection on the card.
 			return apdu.Response{}, ErrResponse
 		default:
-			e.extra = e.next
+			e.next = e.extra
 		}
 	}
 	return out, nil

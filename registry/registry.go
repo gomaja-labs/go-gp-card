@@ -73,7 +73,10 @@ const (
 	CipheredLoadFileDataBlock Privileges = 0x000040
 	ContactlessActivation     Privileges = 0x000020
 	ContactlessSelfActivation Privileges = 0x000010
-	SelfRemoval               Privileges = 0x000008 // GPCS public review v2.3.1.49 §11.1.2
+	// SelfRemoval authorizes Security Domain self-removal (GPCS review
+	// v2.3.1.49 §11.1.2). A base v2.3.1 card ignores this bit. Read back
+	// privileges with GET STATUS (tag C5) even after a successful grant.
+	SelfRemoval Privileges = 0x000008
 )
 
 var ErrPrivileges = errors.New("registry: invalid privileges")

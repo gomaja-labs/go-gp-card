@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -264,4 +265,163 @@ func FuzzComponent(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestArchiveLimits(t *testing.T) {
+	const limit = 4 << 20
+	if _, err := ParseReader(bytes.NewReader(nil), limit+1); !errors.Is(err, ErrLimit) {
+		t.Errorf("oversized archive: %v", err)
+	}
+	files := components(2, false)
+	for len(files) < MaxEntries {
+		files[fmt.Sprintf("extra/%d.txt", len(files))] = nil
+	}
+	raw := files.zip()
+	if _, err := Parse(append(make([]byte, limit-len(raw)), raw...)); err != nil {
+		t.Fatal("at limit", err)
+	}
+	files["extra/overflow.txt"] = nil
+	if _, err := Parse(files.zip()); !errors.Is(err, ErrLimit) {
+		t.Fatal("too many entries", err)
+	}
+}
+
+// A small count in the end record must not let archive/zip allocate
+// thousands of entries before the host detects the overflow.
+func TestArchiveDirectoryCount(t *testing.T) {
+	raw := components(2, false).zip()
+	end := raw[len(raw)-22:]
+	offset := binary.LittleEndian.Uint32(end[16:])
+	dir := raw[offset : len(raw)-22]
+	first := dir[:46+int(binary.LittleEndian.Uint16(dir[28:]))]
+	extra := bytes.Repeat(first, MaxEntries)
+	binary.LittleEndian.PutUint32(end[12:], uint32(len(dir)+len(extra)))
+	bad := bytes.Join([][]byte{raw[:offset], extra, dir, end}, nil)
+	if _, err := Parse(bad); !errors.Is(err, ErrLimit) {
+		t.Fatalf("misleading directory count: %v", err)
+	}
+}
+
+func TestArchiveZip64Directory(t *testing.T) {
+	raw := components(2, false).zip()
+	end := raw[len(raw)-22:]
+	le := binary.LittleEndian
+	record := make([]byte, 56)
+	copy(record, "PK\x06\x06")
+	le.PutUint64(record[4:], 44)
+	le.PutUint16(record[12:], 45)
+	le.PutUint16(record[14:], 45)
+	le.PutUint64(record[24:], uint64(le.Uint16(end[8:])))
+	le.PutUint64(record[32:], uint64(le.Uint16(end[10:])))
+	le.PutUint64(record[40:], uint64(le.Uint32(end[12:])))
+	le.PutUint64(record[48:], uint64(le.Uint32(end[16:])))
+	locator := make([]byte, 20)
+	copy(locator, "PK\x06\x07")
+	le.PutUint64(locator[8:], uint64(len(raw)-22))
+	le.PutUint32(locator[16:], 1)
+	copy(end[8:20], bytes.Repeat([]byte{0xff}, 12))
+	archive := func() []byte {
+		return bytes.Join([][]byte{raw[:len(raw)-22], record, locator, end}, nil)
+	}
+	if _, err := Parse(archive()); err != nil {
+		t.Fatal(err)
+	}
+	le.PutUint64(record[32:], 1<<16+le.Uint64(record[32:]))
+	if _, err := Parse(archive()); !errors.Is(err, ErrLimit) {
+		t.Fatal("wrapped ZIP64 count", err)
+	}
+	le.PutUint64(locator[8:], ^uint64(0))
+	if _, err := Parse(archive()); !errors.Is(err, zip.ErrFormat) {
+		t.Fatal("out-of-range locator", err)
+	}
+}
+
+// A ReaderAt may signal EOF together with a full final read.
+type eofReader struct{ *bytes.Reader }
+
+func (r eofReader) ReadAt(p []byte, off int64) (int, error) {
+	n, err := r.Reader.ReadAt(p, off)
+	if off+int64(n) == r.Size() {
+		return n, io.EOF
+	}
+	return n, err
+}
+
+func TestDirectoryFullReadAtEOF(t *testing.T) {
+	raw := components(2, false).zip()
+	r := eofReader{bytes.NewReader(raw)}
+	if _, err := ParseReader(r, r.Size()); err != nil {
+		t.Fatal(err)
+	}
+	// A 24-byte comment makes the end record plus comment 46 bytes, so the
+	// trailing header probe ends exactly at EOF with a full 46-byte read.
+	withComment := append(append([]byte(nil), raw...), bytes.Repeat([]byte{'c'}, 24)...)
+	binary.LittleEndian.PutUint16(withComment[len(raw)-2:], 24)
+	rc := eofReader{bytes.NewReader(withComment)}
+	if _, err := ParseReader(rc, rc.Size()); err != nil {
+		t.Fatalf("with 24-byte comment: %v", err)
+	}
+}
+
+func TestCheckDirectoryZip64LegacySizeSentinel(t *testing.T) {
+	le := binary.LittleEndian
+	// 1500 * 46 = 69,000 > 0xffff so the 32-bit length=0xffff passes bounds,
+	// offset=0 hits the leading zero byte, and end-0xffff lands mid-header,
+	// ensuring only the Go 1.26 ZIP64 check catches the excessive entry count.
+	const fakeCount = 1500
+	hdr := make([]byte, 46)
+	copy(hdr, "PK\x01\x02")
+	dir := bytes.Repeat(hdr, fakeCount)
+	const dirOff = 1
+	recOff := uint64(dirOff + len(dir))
+	record := make([]byte, 56)
+	copy(record, "PK\x06\x06")
+	le.PutUint64(record[4:], 44)
+	le.PutUint64(record[24:], fakeCount)
+	le.PutUint64(record[32:], fakeCount)
+	le.PutUint64(record[40:], uint64(len(dir)))
+	le.PutUint64(record[48:], dirOff)
+	locator := make([]byte, 20)
+	copy(locator, "PK\x06\x07")
+	le.PutUint64(locator[8:], recOff)
+	le.PutUint32(locator[16:], 1)
+	end := make([]byte, 22)
+	copy(end, "PK\x05\x06")
+	le.PutUint16(end[8:], 1)
+	le.PutUint16(end[10:], 1)
+	le.PutUint32(end[12:], 0xffff)
+	le.PutUint32(end[16:], 0)
+	buf := bytes.Join([][]byte{{0}, dir, record, locator, end}, nil)
+	if err := checkDirectory(bytes.NewReader(buf), int64(len(buf))); !errors.Is(err, ErrLimit) {
+		t.Fatalf("size=0xffff with ZIP64 record: got %v, want ErrLimit", err)
+	}
+
+	// Without a ZIP64 record, a legal 65,535-byte 32-bit directory is accepted.
+	plain := make([]byte, 0xffff+22)
+	copy(plain[0xffff:], "PK\x05\x06")
+	le.PutUint16(plain[0xffff+8:], 1)
+	le.PutUint16(plain[0xffff+10:], 1)
+	le.PutUint32(plain[0xffff+12:], 0xffff)
+	le.PutUint32(plain[0xffff+16:], 0)
+	if err := checkDirectory(bytes.NewReader(plain), int64(len(plain))); err != nil {
+		t.Fatalf("plain 0xffff directory without ZIP64: %v", err)
+	}
+}
+
+func TestCheckDirectoryUnadjustedOffsetChecked(t *testing.T) {
+	le := binary.LittleEndian
+	hdr := make([]byte, 46)
+	copy(hdr, "PK\x01\x02")
+	fakeDir := bytes.Repeat(hdr, MaxEntries+1)
+	tailDir := make([]byte, 64)
+	end := make([]byte, 22)
+	copy(end, "PK\x05\x06")
+	le.PutUint16(end[8:], 1)
+	le.PutUint16(end[10:], 1)
+	le.PutUint32(end[12:], uint32(len(tailDir)))
+	le.PutUint32(end[16:], 0)
+	buf := bytes.Join([][]byte{fakeDir, tailDir, end}, nil)
+	if err := checkDirectory(bytes.NewReader(buf), int64(len(buf))); !errors.Is(err, ErrLimit) {
+		t.Fatalf("unadjusted offset with excessive headers: got %v, want ErrLimit", err)
+	}
 }

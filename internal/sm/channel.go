@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/gomaja-labs/go-gp-card/internal/chain"
@@ -91,34 +92,59 @@ func AppendHeader(dst []byte, c apdu.Command, mac int) []byte {
 // is part of the same exchange as INITIALIZE UPDATE (TS 102 221 V18.4.0
 // §§C.1.4–6). No other caller may advance the session between steps.
 func (s *Channel) Open(ctx context.Context, tx card.Transmitter) error {
+	return s.reserve(ctx, tx, initial, func(tx card.Transmitter) error {
+		update, err := s.initializeLocked(nil)
+		if err != nil {
+			return err
+		}
+		response, err := s.exchangeLocked(ctx, tx, update, 0, 0)
+		if err != nil {
+			return err
+		}
+		auth, err := s.authenticateLocked(response)
+		if err != nil {
+			return err
+		}
+		response, err = s.exchangeLocked(ctx, tx, auth, 0, s.width)
+		if err != nil {
+			return err
+		}
+		return s.confirmLocked(response)
+	})
+}
+
+// Wait for the card without holding the channel mutex or consuming a
+// challenge, counter or MAC. Zero or a manual operation may win the race.
+func (s *Channel) reserve(ctx context.Context, tx card.Transmitter, want stage, fn func(card.Transmitter) error) error {
 	if s == nil {
 		return ErrState
 	}
 	if tx == nil {
 		return ErrConfig
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	check := func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if s.stage != want {
+			return ErrState
+		}
+		return nil
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	update, err := s.initializeLocked(nil)
+	err := check()
+	s.mu.Unlock()
 	if err != nil {
 		return err
 	}
-	response, err := s.exchangeLocked(ctx, tx, update, 0, 0)
-	if err != nil {
-		return err
-	}
-	auth, err := s.authenticateLocked(response)
-	if err != nil {
-		return err
-	}
-	response, err = s.exchangeLocked(ctx, tx, auth, 0, s.width)
-	if err != nil {
-		return err
-	}
-	return s.confirmLocked(response)
+	return card.Reserve(ctx, tx, func(held card.Transmitter) error {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := check(); err != nil {
+			return err
+		}
+		return fn(held)
+	})
 }
 
 func (s *Channel) InitializeUpdate(host []byte) (apdu.Command, error) {
@@ -359,29 +385,20 @@ func Pad(input []byte, size int) []byte {
 // Transmit keeps the exchange exclusive without holding the channel
 // mutex across user transport code. Zero may cancel an in-flight call.
 func (s *Channel) Transmit(ctx context.Context, tx card.Transmitter, c apdu.Command, limit int) (apdu.Response, error) {
-	if s == nil {
-		return apdu.Response{}, ErrState
-	}
-	if tx == nil {
-		return apdu.Response{}, ErrConfig
-	}
-	if err := ctx.Err(); err != nil {
-		return apdu.Response{}, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.stage != readyForCommand {
-		return apdu.Response{}, ErrState
-	}
-	protected, err := s.protect(c, limit)
-	if err != nil {
-		return apdu.Response{}, err
-	}
-	r, err := s.exchangeLocked(ctx, tx, protected, limit, s.mac)
-	if err != nil {
-		return apdu.Response{}, err
-	}
-	return s.verify(r)
+	var out apdu.Response
+	err := s.reserve(ctx, tx, readyForCommand, func(tx card.Transmitter) error {
+		protected, err := s.protect(c, limit)
+		if err != nil {
+			return err
+		}
+		r, err := s.exchangeLocked(ctx, tx, protected, limit, s.mac)
+		if err != nil {
+			return err
+		}
+		out, err = s.verify(r)
+		return err
+	})
+	return out, err
 }
 
 // exchangeLocked temporarily releases the mutex while calling the
@@ -392,19 +409,32 @@ func (s *Channel) exchangeLocked(ctx context.Context, tx card.Transmitter, c apd
 	previous := s.stage
 	s.cancel = cancel
 	s.stage = transmitting
+	completed := false
+	defer func() {
+		// The inner defer reacquires mu even if the transport panics.
+		if !completed {
+			s.close()
+		}
+	}()
 	r, err := func() (apdu.Response, error) {
 		s.mu.Unlock()
 		defer s.mu.Lock()
 		return chain.Send(ctx, tx, c, limit, mac)
 	}()
-	s.cancel = nil
-	if err != nil {
-		s.close()
-		return apdu.Response{}, err
-	}
 	if s.stage != transmitting {
+		if err := ctx.Err(); err != nil {
+			return apdu.Response{}, err
+		}
 		return apdu.Response{}, ErrState
 	}
+	if err != nil {
+		if errors.Is(err, chain.ErrResponse) {
+			return apdu.Response{}, fmt.Errorf("%w: %w", ErrResponse, err)
+		}
+		return apdu.Response{}, err
+	}
+	s.cancel = nil
 	s.stage = previous
+	completed = true
 	return r, nil
 }

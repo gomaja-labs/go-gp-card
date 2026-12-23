@@ -281,3 +281,22 @@ func TestEndRequiresMAC(t *testing.T) {
 		t.Fatal("channel remained open")
 	}
 }
+
+func TestAmbiguousBeginRMAC(t *testing.T) {
+	begin, err := BeginRMAC(RMAC, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sw := range []apdu.StatusWord{0x9110, 0x9200, 0x6283, 0x6310} {
+		s := responseTestChannel(t, CMAC, 0x60)
+		if _, err := s.Wrap(begin); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Unwrap(apdu.Response{SW: sw}); !errors.Is(err, ErrResponse) {
+			t.Errorf("BEGIN R-MAC accepted %v: %v", sw, err)
+		}
+		if _, err := s.DEK(); !errors.Is(err, ErrState) {
+			t.Errorf("session survived %v: %v", sw, err)
+		}
+	}
+}

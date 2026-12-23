@@ -4,7 +4,7 @@ This module implements the off-card commands, data structures and secure messagi
 
 ## Editions and evidence
 
-Sources checked on 19 December 2026.
+Sources checked on 19 December 2026. The command, response and SCP03 provisions below were revisited on 23 December 2026.
 
 | Source | Application |
 | --- | --- |
@@ -31,14 +31,27 @@ Unless qualified, Card Specification (GPCS) section numbers refer to v2.3.1 and 
 | [INSTALL](../cmd/install.go) | §11.5.2.3.1–7. Length-prefixed fields for load, install, make selectable, extradition, registry update and personalization. A combined load begins with P1/P2 `0E 01` and ends with `0E 03`. Use the combined install and make selectable operation for TS 102 226 §8.2.1.3.0. |
 | [STORE DATA](../cmd/store.go) | §§11.1.11–12 and 11.11. DGI lengths below 255 use one byte. Larger lengths use `FF` and two bytes. BER and DGI segmentation retains the object header in the first fragment. Data encryption indicators describe the supplied values separately from secure messaging. |
 | [UICC resources and file access](../cmd/uicc.go) | TS 102 226 §§8.2.1.6–8. `StatusQuery.ParseUICC` checks EA and the application menu. `FF21` wraps counters 81, 82 and 83, each limited to eight bytes by this host (GPCS v2.3.1 §11.3.3.1.2, review v2.3.1.49 §11.3.3.1.3). STORE DATA transfers a BE list of 4F identifiers. An empty forbidden list removes restrictions for the addressed third-party domain. |
-| [Fragmentation](../internal/chain/chain.go) | §§11.1.4–5. Fragment after applying secure messaging. Preserve the final MAC in one APDU. For long DELETE, INSTALL and PUT KEY requests, enable `AllowChaining` and let `Transmit` set P1 bit 8 exclusively on intermediate fragments. LOAD and STORE DATA have their own block protocols. |
+| [Fragmentation](../internal/chain/chain.go) | §§11.1.4–5. Fragment after applying secure messaging. Preserve the final MAC in one APDU. For DELETE, INSTALL and PUT KEY, leave CLA bit 5 and P1 bit 8 clear. `Transmit` sets P1 bit 8 on intermediate fragments. Even with `AllowChaining` off, protection can exceed the wire limit. Use `MaxCommandData()` for a 255-byte limit. LOAD and STORE DATA have their own block protocols. |
 | [Confirmations](../cmd/query.go) | §§11.1.6, 11.2.3, 11.5.3 and 11.6.3. The single byte `00` signals no receipt. Otherwise parse the receipt, counter, unique data and optional token fields. Receipt verification and replay accounting belong to the issuer. |
+
+### Edition-specific choices
+
+GPCS v2.3.1 §11.1 requires cards to ignore reserved bits. The v2.4 public review (v2.3.1.49) assigns some of those bits. Check the card's supported features, including Card Capability Information (tag `67`, review §H.4) where available.
+
+- DELETE P2 `40` (hierarchy) and `20` (self-removal) both reduce to object-only deletion on a base v2.3.1 card (table 11-22 in both editions).
+- GET STATUS P1 `08` (logically deleted files) and `04` (OPEN) are reserved in the base edition (table 11-33). The review requires tag list `5C` for OPEN.
+- Read back GET STATUS tag `C5` after granting Self-Removal. A base card can report success while ignoring the privilege (§11.1.2, table 11-9).
+- Registry update tags `82` and `83` specify cumulative volatile and non-volatile grants in the review. Base table 11-52 omits both tags and leaves their handling unspecified.
 
 ### T=0 and assembled responses
 
-The transmitter exchanges one APDU per call. Under [TS 102 221 V18.4.0](https://www.etsi.org/deliver/etsi_ts/102200_102299/102221/18.04.00_60/ts_102221v180400p.pdf) §§12.1.1 and C.1.4–6, a `61xx` continuation uses plain GET RESPONSE on the same logical channel. Both session types use this procedure in `Open`, including for INITIALIZE UPDATE. During secure messaging, verify the R-MAC on the assembled response (GPCS §11.1.5.2). The host limits each exchange to 256 continuation steps, 256 bytes per fragment and 65,536 assembled data bytes.
+Accept complete replies, including those from extended readers, or pass through `61xx` and `6Cxx`. Under [TS 102 221 V18.4.0](https://www.etsi.org/deliver/etsi_ts/102200_102299/102221/18.04.00_60/ts_102221v180400p.pdf) §§12.1.1.1 and C.1.4–6, follow `61xx` immediately with plain GET RESPONSE on the same channel, including during INITIALIZE UPDATE. Verify the R-MAC over the assembled reply (GPCS §11.1.5.2). The limits are 65,536 data bytes and 256 **empty** `61xx` continuations. A completed reply is processed even if cancellation arrives with it.
 
-On an empty `6Cxx` response to a case 2 command, including GET DATA E0 or GET RESPONSE, retry that APDU once with Le set to SW2 (`00` means 256). Return a second `6Cxx` to the caller. A transport error, command data, absent Le or any response data precludes this retry.
+On an empty `6Cxx` response to a case 2 command, retry that APDU once with Le set to SW2 (`00` means 256). Never replay command data or a command MAC. A second `6Cxx` on the original command is returned as its status. A failed GET RESPONSE, including a repeated `6Cxx`, instead yields an error wrapping `*apdu.StatusError` (§7.3.1.1.0). The management command may already have run.
+
+For a raw T=0 link exposing bare case 4 warnings, use `card.T0(tx)` (§7.3.1.1.4 and annex C.1.7). Keep automatic follow-ups disabled beneath it. On a proactive UICC terminal, wrap only the GP path with `card.Proactive(card.T0(tx), pending)`, omitting the inner adapter for a complete transport. This lets T=0 collect pending data before mapping `91xx` to `9000` (§7.4.2.1). Record only the FETCH length in the callback. Send FETCH and TERMINAL RESPONSE on the basic channel after the reservation ends. If a card computes its R-MAC over `91xx`, normalization will fail authentication.
+
+Use one shared `card.Reserver` per physical card or serialize externally. `Open` reserves both handshake commands. Each `Transmit` reserves all fragments, retries and continuations. To cover multiple LOAD or STORE DATA blocks or GET STATUS pages, use `card.Reserve` around the loop. Use only its callback handle inside the reservation. The original waits for release. Wrappers that embed a session and override `Transmit` must also override `Reserve` to preserve their behavior. A reservation over AT cannot exclude traffic initiated by the modem itself.
 
 GPCS §11.1.6 table 11-13 lists receipt lengths through `81 FF`. A 255-byte confirmation with that prefix occupies 257 bytes. As a compatibility extension, `ParseConfirmation` accepts reassembled responses up to 65,536 bytes, including canonical `82` lengths of 256 or more on the confirmation and receipt. For example, `82 01 0E` introduces a 270-byte body. The remaining fields keep their one-byte lengths. This parser limit does not change the command-specific limits on cards, including the 256-byte LOAD response limit in §11.6.3.1.
 
@@ -55,7 +68,7 @@ SIM parameters occupy EF/CA. UICC parameters occupy EA at the same level as EF. 
 
 ## Key inventory and PUT KEY
 
-[Key information](../keyset/keyinfo.go) follows §§11.1.8 and 11.3.3.1.1. Each E0 contains C0 entries in card order. A basic length of `00` represents 256 bytes or more. A replacement must match the type and reach that threshold. Use an extended record to check the exact two-byte length. Extended E0 also carries usage and access. [Individual key information](../keyset/individual.go) follows the v2.4 public review (v2.3.1.49) §11.3.3.1.2 for E1, including key purpose and component attributes.
+[Key information](../keyset/keyinfo.go) follows §§11.1.8 and 11.3.3.1.1. Each E0 contains C0 entries in card order. A basic length of `00` represents 256 bytes or more. A replacement must match the type and reach that threshold. Use an extended record to check the exact two-byte length. Extended E0 also carries usage and access. GPCS v2.3.1 table 11-29 lists usage lengths zero and one, although §11.1.9 defines a second byte. The parser accepts zero through two as explicitly permitted by v2.3.1.49 table 11-29. [Individual key information](../keyset/individual.go) follows the v2.4 public review (v2.3.1.49) §11.3.3.1.2 for E1, including key purpose and component attributes.
 
 F0 replaces the component length with a curve parameter reference. GPCS v2.3.1 §B.4.1, cited by the E0 text, covers curve parameters and key lengths. GPCS v2.4 §B.4.2 (public review v2.3.1.49) and v2.3.1 §B.4.2 specify the reference encoding. Bit 8 of the first octet selects a second octet.
 
@@ -77,7 +90,7 @@ GPCS v2.3.1 §11.8.2.3.4 recommends an equal or stronger AES DEK. Both local mod
 
 ## CAP and load data
 
-The [reader](../cap/parse.go) accepts CAP **format** 2.1, 2.2 and 2.3, including extended 2.3. Java Card **platform** 3.1 introduced the 2.3 format. The ZIP reader limits the input to 32 MiB, 1,024 entries, 8 MiB per component and 16 MiB total component content. It checks paths, sizes, CRCs, [structural references](../cap/components.go) and [metadata](../cap/metadata.go) using JCVM §§6.2, 6.4–16.
+The [reader](../cap/parse.go) accepts CAP **format** 2.1, 2.2 and 2.3, including extended 2.3. Java Card **platform** 3.1 introduced the 2.3 format. The ZIP reader limits input to 4 MiB, checks both declared and actual directory counts against 1,024 entries before allocating file records, and permits 8 MiB per component and 16 MiB total component content. It checks paths, sizes, CRCs, [structural references](../cap/components.go) and [metadata](../cap/metadata.go) using JCVM §§6.2, 6.4–16.
 
 An internal `CONSTANT_StaticMethodref` may point to a static method, a constructor or a private instance method. JCVM 3.1/3.2 §§6.8.3 and 7.5.55–56 describe the uses by `invokespecial` and `invokestatic`. The target must be concrete. The separate Export component check retains the static or constructor requirement.
 
@@ -89,7 +102,9 @@ Sections C.2–3 define the digest and signature input. Hash the exact ordered c
 
 [SCP03](../scp03) follows Amendment D public review v1.1.2.6 §§4.1.5, 5.1, 6.2 and 7.1. Session key derivation uses the prescribed counter-mode CMAC input. S8 and S16 transmit 8 and 16 bytes respectively. Both retain a full 16-byte command chaining value. Command encryption advances the counter on each command, including an empty one. Response encryption separates the IV direction. Verify the response MAC over ciphertext and status before decrypting. The supported security levels are `00`, `01`, `03`, `11`, `13` and `33`.
 
-[BEGIN and END R-MAC SESSION](../scp03/rmac.go) follow Amendment D review v1.1.2.6 §§7.1.3–4. The normalized class must be `80`. Reject `90` and nested BEGIN commands before changing channel state. BEGIN omits Le by default (table 7-8). For a `13` to `33` upgrade, Le 256 is also accepted to receive the R-MAC at the previous level (§7.1.3.6). END still requires the current R-MAC. Only a successful authenticated response commits the change when R-MAC is active.
+[BEGIN and END R-MAC SESSION](../scp03/rmac.go) follow Amendment D review v1.1.2.6 §§7.1.3–4. The normalized class must be `80`. Reject `90` and nested BEGIN commands before changing channel state. BEGIN omits Le by default (table 7-8). For a `13` to `33` upgrade, Le 256 is also accepted to receive the R-MAC at the previous level (§7.1.3.6). END still requires the current R-MAC. Prefer enabling R-MAC at EXTERNAL AUTHENTICATE. When R-MAC is off, BEGIN itself receives an unauthenticated reply. Only an empty `9000` commits the change. A genuine error leaves the previous level intact. Other success indications and warnings on BEGIN invalidate the session. Use a supplementary channel on UICCs to avoid the basic-channel meanings of INS `78` and `7A` (TS 102 221 table 10.5, note 2).
+
+Amendment D review §6.2.5 protects `9000`, `62xx` and `63xx`. When R-MAC is active, bare UICC successes `91xx` and `92xx` fail authentication. Error statuses are unauthenticated. After an error on an irreversible command, confirm the resulting state with an authenticated GET STATUS.
 
 [Legacy SCP02](../scp02) is isolated to Card Specification v2.3.1 §§E.1.1, E.4 and E.5. Explicit `15` and `55` use separate double-length DES keys, a sequence counter, modified command headers, retail MAC, encrypted previous ICV and optional command encryption. Option `55` verifies the pseudo-random challenge against the invoking AID. The host must know the option in advance. These options lack R-MAC.
 

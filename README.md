@@ -20,7 +20,9 @@ See [standards and verification scope](docs/standards.md) for editions, clauses,
 
 Select the intended security domain first. `cmd.SelectISD()` requests the default selection. Use `cmd.Select(id, false)` with an explicit AID when needed. AIDs are binary values. Parse printable input with `aid.FromHex`.
 
-The following function takes a [go-uicc card transmitter](https://github.com/gomaja-labs/go-uicc/tree/main/card) on the basic channel. The transmitter must exchange one command per call. Leave automatic retries and GET RESPONSE handling disabled.
+The example uses a [go-uicc card transmitter](https://github.com/gomaja-labs/go-uicc/tree/main/card) on the basic channel. Supply complete responses or pass through `61xx` and `6Cxx`. For a raw T=0 link that can return a bare case 4 warning, use `card.T0(tx)`. Leave automatic retries and GET RESPONSE disabled underneath it.
+
+Share one `card.Session` per physical card. Its logical channels share a reservation across command fragments, Le corrections and GET RESPONSE. With a transmitter that lacks `card.Reserver`, serialize access across all channels yourself.
 
 ```go
 package management
@@ -84,16 +86,17 @@ func Open(ctx context.Context, tx card.Transmitter, domain aid.AID, keys keyset.
 
 `Open` generates a fresh challenge, collects the complete INITIALIZE UPDATE response across any `61xx` continuations, verifies the card and completes EXTERNAL AUTHENTICATE. Set `Keys.Version` to the actual nonzero key version, including a factory value such as `FF`. `FirstAvailable` sends selector `00` and still checks the returned version against the configured one.
 
-Use `defer s.Zero()` after opening. Send commands with `s.Transmit(ctx, tx, command, limit)`. Check the returned status even when the exchange succeeds. SCP03 protects `9000`, `62xx` and `63xx` when R-MAC is selected. Other error status words carry no R-MAC.
+Use `defer s.Zero()` after opening. Send commands with `s.Transmit(ctx, tx, command, limit)` and check the returned status. Prefer selecting R-MAC at EXTERNAL AUTHENTICATE. If R-MAC was off, the reply to `scp03.BeginRMAC` is itself unauthenticated. `scp03.EndRMAC()` restores the original level after a verified `9000`.
 
-- Keep one exchange in flight per channel. If using the low-level `Wrap` and `Unwrap` pair, supply one complete short response. After an ambiguous transport failure, discard the session and re-establish card state before deciding whether to repeat the operation.
-- A zero limit permits 255 wire data bytes. Respect a smaller card or reader limit. `AllowChaining` enables logical DELETE, INSTALL and PUT KEY messages longer than one APDU. Pass them directly to `Transmit`. Serializing the logical message as an extended APDU would bypass GlobalPlatform fragmentation.
-- To increase response protection within an SCP03 session, send `scp03.BeginRMAC` through the session. `scp03.EndRMAC()` restores the initial level once the last R-MAC has been verified.
+- With R-MAC active, SCP03 authenticates `9000`, `62xx` and `63xx`, and rejects bare `91xx` and `92xx`. Error statuses carry no R-MAC. After an error on an irreversible command, check the result with an authenticated GET STATUS before considering a retry.
+- On a UICC, open a supplementary channel, select the domain there and set `Config.Channel` to the lease number. On the basic channel, INS `78` and `7A` also mean GET IDENTITY and EXCHANGE CAPABILITIES. For proactive commands, see [transport ordering](docs/standards.md#t0-and-assembled-responses).
+- Keep one exchange in flight per channel. A timeout waiting for the card leaves the session intact. A failed GET RESPONSE leaves the original command's outcome uncertain and closes the session. Re-establish card state after an interrupted exchange. For manual `Wrap` and `Unwrap`, supply one complete short response.
+- A zero limit permits 255 wire data bytes. Respect a smaller reader or card limit. `AllowChaining` lets builders accept longer DELETE, INSTALL and PUT KEY messages. Even with it off, padding or a MAC can force P1 bit 8 fragmentation. Budget with `s.MaxCommandData()` at the default limit. Pass the logical command directly to `Transmit` with both chaining flags clear.
 - For deployed SCP02 cards call `scp02.New(scp02.LegacyOptIn, cfg)` followed by the same `s.Open(ctx, tx)`. These options use double-length 3DES and provide no response authentication. Neither protocol falls back automatically. Authentication-only operation requires `AllowPlaintext`.
 
 ## Load a CAP
 
-1. Parse the ZIP with `cap.Parse` or `cap.ParseReader`. Select a component directory with `cap.ParseDirectory` for multi-package archives. Inspect `File.AID`, `Packages`, `Applets`, `Imports` and `Sizes`.
+1. Parse the ZIP (at most 4 MiB and 1,024 entries) with `cap.Parse` or `cap.ParseReader`. Select a component directory with `cap.ParseDirectory` for multi-package archives. Inspect `File.AID`, `Packages`, `Applets`, `Imports` and `Sizes`.
 2. Compute `digest := file.LFDBHash()` for the default SHA-256 profile. Hash the unencapsulated components. The C4 header and any E2 DAPs are outside the digest. For other hash strengths or an included descriptor, use `file.Digest` with consistent load options.
 3. Build `cmd.InstallForLoad` with the file AID, target domain and the required hash. Use `file.LFDB()` for the default C4 object or `file.BuildLoadFile` for DAPs. Prepare and validate the whole load before transmitting.
 4. Call `cap.Split` with a block budget that reserves space for the negotiated MAC and padding. `s.MaxCommandData()` gives that budget for a 255-byte wire limit. Send each `cmd.Load(b.Number, b.Last, b.Data)` in order. Check SW and parse each confirmation.

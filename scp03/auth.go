@@ -119,6 +119,7 @@ func (e *engine) Authenticate(host, data []byte) (apdu.Command, error) {
 	}
 	clear(e.keys[0])
 	clear(e.keys[1])
+	e.keys[0], e.keys[1] = nil, nil
 	hostCryptogram := derive(sessionMAC, 1, width, ctx)
 	return e.sign(apdu.Command{CLA: 0x80, INS: 0x82, P1: byte(e.level), Data: hostCryptogram})
 }
