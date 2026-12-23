@@ -279,3 +279,82 @@ func FuzzT0Response(f *testing.F) {
 		}
 	})
 }
+
+func TestRejectISOChaining(t *testing.T) {
+	for _, ch := range []int{0, 3, 4, 19} {
+		for _, ins := range []byte{0xd8, 0xe4, 0xe6} {
+			c, err := (apdu.Command{CLA: 0x90, INS: ins}).WithChannel(ch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, size := range []int{1, 256} {
+				if err := Check(c, size, 255, 0); !errors.Is(err, ErrChain) {
+					t.Errorf("channel %d, INS %02x, size %d: %v", ch, ins, size, err)
+				}
+			}
+		}
+	}
+}
+
+func TestResponseBounds(t *testing.T) {
+	for _, n := range []int{300, 65536, 65537} {
+		data := testutil.Sequence(n)
+		tx := transmit(func(apdu.Command) (apdu.Response, error) {
+			return apdu.Response{SW: 0x9000, Data: data}, nil
+		})
+		r, err := Send(t.Context(), tx, apdu.Command{Le: 256}, 0, 0)
+		if n > 65536 {
+			if !errors.Is(err, ErrResponse) || len(r.Data) != 0 {
+				t.Fatal("oversize response", err)
+			}
+		} else if err != nil || r.SW != 0x9000 || !bytes.Equal(r.Data, data) {
+			t.Errorf("complete response of %d bytes: %v", n, err)
+		}
+	}
+	// Only empty continuations consume the step budget, even when interleaved.
+	for _, extra := range []int{0, 1} {
+		calls := 0
+		tx := transmit(func(apdu.Command) (apdu.Response, error) {
+			calls++
+			if calls <= 512 {
+				r := apdu.Response{SW: 0x6101}
+				if calls%2 == 0 {
+					r.Data = []byte{1}
+				}
+				return r, nil
+			}
+			return apdu.Response{SW: 0x9000, Data: make([]byte, 65536-256+extra)}, nil
+		})
+		r, err := Send(t.Context(), tx, apdu.Command{Le: 1}, 0, 0)
+		if calls != 513 || extra == 0 && (err != nil || len(r.Data) != 65536) ||
+			extra == 1 && (!errors.Is(err, ErrResponse) || len(r.Data) != 0) {
+			t.Errorf("extra=%d calls=%d size=%d err=%v", extra, calls, len(r.Data), err)
+		}
+	}
+}
+
+func TestContinuationStatus(t *testing.T) {
+	for _, sw := range []apdu.StatusWord{0x6200, 0x63c1, 0x9000, 0x9110, 0x9200, 0x9f01} {
+		tx := transmit(func(apdu.Command) (apdu.Response, error) {
+			return apdu.Response{SW: sw}, nil
+		})
+		if r, err := collect(t.Context(), tx, 0, apdu.Response{SW: 0x6110}); err != nil || r.SW != sw {
+			t.Fatalf("status %v: %+v %v", sw, r, err)
+		}
+	}
+}
+
+func TestCancelBeforeGetResponse(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	tx := transmit(func(c apdu.Command) (apdu.Response, error) {
+		if c.INS == 0xc0 {
+			t.Fatal("sent GET RESPONSE after cancellation")
+		}
+		cancel()
+		return apdu.Response{SW: 0x6110}, nil
+	})
+	if _, err := Send(ctx, tx, apdu.Command{INS: 0xca, Le: 256}, 0, 0); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}

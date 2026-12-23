@@ -79,15 +79,15 @@ func TestAuthenticatedMalformedData(t *testing.T) {
 }
 
 func TestStatusOnly(t *testing.T) {
-	for _, sw := range []apdu.StatusWord{0x9000, 0x6200, 0x63c1, 0x6985, 0x6a80, 0x91ff} {
+	for _, sw := range []apdu.StatusWord{0x9000, 0x6200, 0x63c1, 0x6985, 0x6a80, 0x91ff, 0x9200} {
 		s := active(t, vectors[0])
 		if _, err := s.Wrap(sampleCommand()); err != nil {
 			t.Fatal(err)
 		}
 		p, err := s.Unwrap(apdu.Response{SW: sw})
-		if sw == 0x9000 || sw.SW1() == 0x62 || sw.SW1() == 0x63 {
+		if sw == 0x9000 || sw == 0x91ff || sw == 0x9200 || sw.SW1() == 0x62 || sw.SW1() == 0x63 {
 			if !errors.Is(err, ErrAuthentication) {
-				t.Fatalf("missing R-MAC, %v", err)
+				t.Errorf("missing R-MAC for %v, %v", sw, err)
 			}
 		} else if err != nil || p.SW != sw || len(p.Data) != 0 {
 			t.Fatal(err)
@@ -229,5 +229,25 @@ func TestInactiveSession(t *testing.T) {
 	}
 	if s.MaxCommandData() != 0 {
 		t.Fatal("inactive session size")
+	}
+}
+
+func TestStaticKeysReleased(t *testing.T) {
+	v := vectors[0]
+	cfg := config(t, v)
+	defer cfg.Keys.Zero()
+	e := engine{version: cfg.Keys.Version, mode: v.mode, level: full}
+	defer e.Zero()
+	for i, k := range cfg.Keys.Keys {
+		e.keys[i] = k.Bytes()
+	}
+	copies := e.keys
+	if _, err := e.Authenticate(challenge(v), initResponse(v).Data); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		if e.keys[i] != nil || !bytes.Equal(copies[i], make([]byte, v.size)) {
+			t.Errorf("static key %d was not cleared and released", i+1)
+		}
 	}
 }

@@ -197,6 +197,8 @@ func (k *KeyInfo) parse(b []byte) bool {
 	if !k.Extended {
 		return true
 	}
+	// GPCS v2.3.1 table 11-29 lists lengths 0 and 1, but §11.1.9
+	// defines a second usage byte. Review v2.3.1.49 table 11-29 allows 0–2.
 	if len(b) < 2 || b[0] > 2 || int(b[0])+2 > len(b) {
 		return false
 	}

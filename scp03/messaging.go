@@ -74,6 +74,11 @@ func (e *engine) unwrap(r apdu.Response) (apdu.Response, error) {
 		if len(r.Data) != 0 {
 			return apdu.Response{}, ErrResponse
 		}
+		// UICC success includes 91xx and 92xx (TS 102 221 V18.4.0
+		// tables 10.7 and 11.33). Never report an unverified success.
+		if r.SW.Success() {
+			return apdu.Response{}, ErrAuthentication
+		}
 		return r, nil
 	}
 	n := len(r.Data) - int(e.mode)

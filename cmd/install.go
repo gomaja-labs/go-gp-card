@@ -152,10 +152,12 @@ func InstallForExtradition(r ExtraditionRequest) (apdu.Command, error) {
 // RegistryRequest distinguishes omitted privileges from an explicit
 // zero mask. An empty Instance targets OPEN and requires Restrict.
 type RegistryRequest struct {
-	Domain, Instance                          aid.AID
-	Privileges                                *registry.Privileges
-	Implicit, Services                        []byte
-	Restrict                                  byte
+	Domain, Instance   aid.AID
+	Privileges         *registry.Privileges
+	Implicit, Services []byte
+	Restrict           byte
+	// Cumulative grants use tags 82 and 83 (GPCS review v2.3.1.49
+	// table 11-52). Base v2.3.1 table 11-52 leaves their handling unspecified.
 	CumulativeVolatile, CumulativeNonVolatile *uint32
 	Control                                   []bertlv.TLV
 	Token                                     []byte

@@ -20,7 +20,7 @@ import (
 
 // Host resource limits, applied before and during decompression.
 const (
-	MaxArchiveSize   = 32 << 20
+	MaxArchiveSize   = 4 << 20
 	MaxComponentSize = 8 << 20
 	MaxTotalSize     = 16 << 20
 	MaxEntries       = 1024
@@ -103,6 +103,9 @@ func ParseReader(r io.ReaderAt, size int64) (*File, error) { return ParseDirecto
 func ParseDirectory(r io.ReaderAt, size int64, dir string) (*File, error) {
 	if r == nil || size < 0 || size > MaxArchiveSize {
 		return nil, fmt.Errorf("%w: %w", ErrCAP, ErrLimit)
+	}
+	if err := checkDirectory(r, size); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCAP, err)
 	}
 	z, err := zip.NewReader(r, size)
 	if err != nil {

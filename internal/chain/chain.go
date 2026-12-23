@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/gomaja-labs/go-uicc/apdu"
 	"github.com/gomaja-labs/go-uicc/card"
@@ -27,7 +28,7 @@ func Check(c apdu.Command, size, limit, mac int) error {
 	}
 	switch c.INS {
 	case 0xd8, 0xe4, 0xe6:
-		if c.P1&0x80 != 0 {
+		if c.P1&0x80 != 0 || c.CLA&0x10 != 0 {
 			return ErrChain
 		}
 	default:
@@ -50,6 +51,18 @@ func Send(ctx context.Context, tx card.Transmitter, c apdu.Command, limit, mac i
 	if err := Check(c, len(c.Data), limit, mac); err != nil {
 		return apdu.Response{}, err
 	}
+	var out apdu.Response
+	err := card.Reserve(ctx, tx, func(held card.Transmitter) error {
+		var err error
+		out, err = send(ctx, held, c, limit, mac)
+		return err
+	})
+	return out, err
+}
+
+// Keep all fragments, Le corrections and GET RESPONSEs on the same
+// reservation (GPCS v2.3.1 §11.1.5.1, TS 102 221 V18.4.0 §12.1.1.1).
+func send(ctx context.Context, tx card.Transmitter, c apdu.Command, limit, mac int) (apdu.Response, error) {
 	data := c.Data
 	for {
 		if err := ctx.Err(); err != nil {
@@ -98,19 +111,28 @@ func exchange(ctx context.Context, tx card.Transmitter, c apdu.Command) (apdu.Re
 // Bound both the response length and the number of empty continuations.
 func collect(ctx context.Context, tx card.Transmitter, ch int, r apdu.Response) (apdu.Response, error) {
 	var data []byte
-	for i := 0; ; i++ {
-		if err := ctx.Err(); err != nil {
-			return apdu.Response{}, err
-		}
-		if len(r.Data) > 256 || len(data)+len(r.Data) > 65536 {
+	empty := 0
+	for first := true; ; first = false {
+		if len(r.Data) > apdu.MaxLe-len(data) {
 			return apdu.Response{}, ErrResponse
 		}
 		data = append(data, r.Data...)
 		if r.SW.SW1() != 0x61 {
+			// TS 102 221 V18.4.0 §7.3.1.1.0: a failed GET RESPONSE
+			// says nothing about whether the original command ran.
+			if !first && failed(r.SW) {
+				return apdu.Response{}, fmt.Errorf("%w: GET RESPONSE: %w", ErrResponse, &apdu.StatusError{SW: r.SW})
+			}
 			return apdu.Response{SW: r.SW, Data: data}, nil
 		}
-		if i >= 256 {
-			return apdu.Response{}, ErrResponse
+		if len(r.Data) == 0 {
+			empty++
+			if empty > 256 {
+				return apdu.Response{}, ErrResponse
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return apdu.Response{}, err
 		}
 		c, err := apdu.GetResponse(r.SW.Length())
 		if err != nil {
@@ -125,4 +147,8 @@ func collect(ctx context.Context, tx card.Transmitter, ch int, r apdu.Response) 
 			return apdu.Response{}, err
 		}
 	}
+}
+
+func failed(sw apdu.StatusWord) bool {
+	return sw.SW1() != 0x62 && sw.SW1() != 0x63 && sw>>12 != 9
 }

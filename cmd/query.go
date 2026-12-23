@@ -155,11 +155,15 @@ func ParseCPLC(b []byte) (CPLC, error) {
 type Scope byte
 
 const (
-	Issuer          Scope = 0x80
-	Applications    Scope = 0x40
-	LoadFiles       Scope = 0x20
-	Modules         Scope = 0x10
-	DeletedFiles    Scope = 0x08
+	Issuer       Scope = 0x80
+	Applications Scope = 0x40
+	LoadFiles    Scope = 0x20
+	Modules      Scope = 0x10
+	// DeletedFiles selects logically deleted files with references (GPCS
+	// review v2.3.1.49 table 11-33). A base v2.3.1 card ignores this bit.
+	DeletedFiles Scope = 0x08
+	// Open selects OPEN and requires a tag list (GPCS review v2.3.1.49
+	// §11.4.2.1). A base v2.3.1 card ignores this bit.
 	Open            Scope = 0x04
 	DomainHierarchy Scope = 0x60 // SET STATUS
 )

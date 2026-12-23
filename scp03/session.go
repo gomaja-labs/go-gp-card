@@ -90,9 +90,9 @@ func New(c Config) (*Session, error) {
 }
 
 // Open sends INITIALIZE UPDATE with a fresh challenge, verifies the
-// complete card response and sends EXTERNAL AUTHENTICATE. The transport
-// must exchange one APDU per call. Open follows 61xx on the same channel.
-// Discard the session after a failed handshake.
+// complete card response and sends EXTERNAL AUTHENTICATE. Open reserves
+// both steps when tx implements card.Reserver. A timeout waiting for the
+// reservation leaves the session unopened. Discard it if the handshake fails.
 func (s Session) Open(ctx context.Context, tx card.Transmitter) error {
 	return s.ch.Open(ctx, tx)
 }
@@ -136,8 +136,9 @@ func (Session) String() string   { return "[REDACTED]" }
 func (Session) GoString() string { return "[REDACTED]" }
 
 // Transmit protects the complete command, sends short APDUs, follows
-// 61xx, then processes the full response (GPCS §§11.1.5.1–2). The
-// transport must send one APDU per call without automatic retries.
+// 61xx, then processes the full response (GPCS §§11.1.5.1–2). Supply
+// complete responses or pass through 61xx and 6Cxx. Share one card.Reserver
+// across logical channels or serialize access to the card externally.
 // A zero limit allows 255 bytes per command. Use the card's supported
 // limit when smaller. Transport failures close the session.
 func (s Session) Transmit(ctx context.Context, tx card.Transmitter, c apdu.Command, limit int) (apdu.Response, error) {

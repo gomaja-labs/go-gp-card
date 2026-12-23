@@ -52,8 +52,9 @@ func message(ins, p1, p2 byte, data []byte, le int, chaining bool) (apdu.Command
 }
 
 // Transmit sends a plain command, handling P1.b8 fragmentation and 61xx
-// response chaining (GPCS v2.3.1 §§11.1.5.1–2). The transmitter
-// must exchange one APDU at a time. On a data-free 6Cxx, a case 2
+// response chaining (GPCS v2.3.1 §§11.1.5.1–2). Use a shared card.Reserver
+// or serialize access externally. The transmitter can return complete
+// responses or pass through 61xx and 6Cxx. On a data-free 6Cxx, a case 2
 // command gets one retry with corrected Le (TS 102 221 V18.4.0 §C.1.5).
 // A zero limit permits 255 data bytes.
 // For secure messaging use the appropriate session's Transmit method.
