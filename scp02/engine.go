@@ -101,7 +101,8 @@ func (e *engine) Protect(c apdu.Command) (apdu.Command, error) {
 // Encryption is applied afterwards and excludes the C-MAC.
 func (e *engine) protect(c apdu.Command, first bool) (apdu.Command, error) {
 	c.CLA |= 4
-	msg := sm.AppendHeader(nil, c, 8)
+	// Reserve the complete input, including the retail MAC padding.
+	msg := sm.AppendHeader(make([]byte, 0, 7+len(c.Data)+des.BlockSize), c, 8)
 	msg = append(msg, c.Data...)
 	defer clear(msg)
 	var iv *[8]byte
@@ -114,7 +115,6 @@ func (e *engine) protect(c apdu.Command, first bool) (apdu.Command, error) {
 	}
 	if !first && e.level&CDecryption != 0 && len(c.Data) > 0 {
 		padded := sm.Pad(c.Data, des.BlockSize)
-		clear(c.Data)
 		if err = encrypt(e.enc, padded); err != nil {
 			clear(padded)
 			return apdu.Command{}, err

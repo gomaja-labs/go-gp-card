@@ -7,6 +7,7 @@ import (
 	"math"
 	"testing"
 
+	"github.com/gomaja-labs/go-gp-card/internal/sm"
 	"github.com/gomaja-labs/go-gp-card/internal/testutil"
 	"github.com/gomaja-labs/go-uicc/aid"
 	"github.com/gomaja-labs/go-uicc/apdu"
@@ -249,5 +250,58 @@ func TestStaticKeysReleased(t *testing.T) {
 		if e.keys[i] != nil || !bytes.Equal(copies[i], make([]byte, v.size)) {
 			t.Errorf("static key %d was not cleared and released", i+1)
 		}
+	}
+}
+
+// Amendment D review v1.1.2.6 §6.2.2.1 increments the three-byte
+// sequence before computing the challenge, even on the first update.
+func TestPseudoRandomSequence(t *testing.T) {
+	for _, v := range []vector{vectors[1], vectors[2]} {
+		data := hexBytes(v.update)
+		seq := data[len(data)-3:]
+		clear(seq)
+		if _, err := ParseInitializeUpdate(data); !errors.Is(err, ErrResponse) {
+			t.Errorf("S%d zero sequence: %v", v.mode, err)
+		}
+		seq[2] = 1
+		if u, err := ParseInitializeUpdate(data); err != nil || !bytes.Equal(u.Sequence, seq) {
+			t.Fatal("first sequence", err)
+		}
+	}
+}
+
+func TestResponseErrorErasesKeys(t *testing.T) {
+	v := vectors[2]
+	cfg := config(t, v)
+	defer cfg.Keys.Zero()
+	e := engine{version: cfg.Keys.Version, mode: v.mode, level: full, aid: cfg.AID}
+	for i, k := range cfg.Keys.Keys {
+		e.keys[i] = k.Bytes()
+	}
+	s := Session{ch: sm.New(&e, 0, byte(e.version), int(e.mode), 16, byte(full))}
+	defer s.Zero()
+	if _, err := s.InitializeUpdate(challenge(v)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ExternalAuthenticate(initResponse(v)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Confirm(apdu.Response{SW: 0x9000}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Wrap(sampleCommand()); err != nil {
+		t.Fatal(err)
+	}
+	owned := [][]byte{e.enc, e.mac, e.rmac, e.keys[2]}
+	if _, err := s.Unwrap(apdu.Response{SW: 0x9000}); !errors.Is(err, ErrAuthentication) {
+		t.Fatal(err)
+	}
+	for i, k := range owned {
+		if len(k) != v.size || !bytes.Equal(k, make([]byte, v.size)) {
+			t.Fatalf("key %d retained", i)
+		}
+	}
+	if e.chain != [16]byte{} || e.counter != 0 {
+		t.Fatal("session state retained")
 	}
 }

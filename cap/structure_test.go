@@ -48,8 +48,8 @@ func privatePackage() fixture {
 	m.component(Method, h("02000000090000000d0001307a0001307a"))
 	m.component(RefLocation, h("020000000000000000"))
 	m.component(Descriptor, h("02"+
-		"0100010002000000000100090000010004000100000000"+
-		"01ff00000d0000000001ff080100010004000100000000"+
+		"020001000200000000010009000001000400010000000000c1000d0000000000"+
+		"01ff00000e0000000001ff080100010004000100000000"+
 		"0001ffff04b431"))
 	d := m["Directory.cap"]
 	d[len(d)-2] = 2
@@ -73,7 +73,7 @@ func TestPrivatePackageAndMethodBlocks(t *testing.T) {
 		func(m fixture) { m["Method.capx"][13] = 9 },
 		func(m fixture) { m["Method.capx"][13] = 17 },
 		func(m fixture) { m["RefLocation.capx"][5] = 1 },
-		func(m fixture) { m["Descriptor.capx"][41] = 2 },
+		func(m fixture) { m["Descriptor.capx"][50] = 2 },
 		func(m fixture) { m["Applet.cap"][11] = 2 },
 	} {
 		c := privatePackage()
@@ -95,7 +95,7 @@ func TestComponentCrossReferences(t *testing.T) {
 		"bad handler index":             func(m fixture) { m["Descriptor.cap"][24] = 1 },
 		"pool class offset":             func(m fixture) { m.component(ConstantPool, h("000101000400")) },
 		"pool static field":             func(m fixture) { m.component(ConstantPool, h("000105000100")) },
-		"pool signature":                func(m fixture) { m["Descriptor.cap"][28] = 0xfe },
+		"pool signature":                func(m fixture) { m["Descriptor.cap"][37] = 0xfe },
 		"export method":                 func(m fixture) { m.component(Export, h("01000200010002")) },
 		"export field":                  func(m fixture) { m.component(Export, h("01000201000000")) },
 		"debug empty string pool":       func(m fixture) { m.component(Debug, h("000000000000")) },
@@ -118,6 +118,22 @@ func TestComponentCrossReferences(t *testing.T) {
 	}
 }
 
+// Keep the implementation class and its static method, without the
+// applet declaration and its accompanying shareable interface.
+func libraryFixture() fixture {
+	m := components(2, false)
+	delete(m, "Applet.cap")
+	m["Header.cap"][9] &^= 4
+	clear(m["Directory.cap"][7:9])
+	m["Directory.cap"][34] = 0
+	m.component(Class, m["Class.cap"][3:15])
+	m.component(Export, testutil.Hex("01000200010001"))
+	d := m["Descriptor.cap"][3:]
+	d[0] = 1
+	m.component(Descriptor, append(d[:22:22], d[31:]...))
+	return m
+}
+
 // JCVM 3.1/3.2 §§6.8.3, 7.5.55–56. The second method starts at
 // offset 4, after the install method. Its type at offset 7 is ()void.
 func TestStaticMethodrefTargets(t *testing.T) {
@@ -137,9 +153,12 @@ func TestStaticMethodrefTargets(t *testing.T) {
 		{"unknown method", 0x02, 5, false, false},
 		{"export private instance", 0x02, 4, true, false},
 		{"export public static", 0x09, 4, true, true},
+		{"export protected constructor", 0x84, 4, true, true},
+		{"export private static", 0x0a, 4, true, false},
+		{"export package constructor", 0x80, 4, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := components(2, false)
+			m := libraryFixture()
 			m.component(ConstantPool, []byte{0, 1, 6, 0, 0, tc.offset})
 			code := testutil.Hex("0001307a")
 			second := []byte{1, tc.flags, 0, 4, 0, 7, 0, 1, 0, 0, 0, 0}
@@ -155,7 +174,7 @@ func TestStaticMethodrefTargets(t *testing.T) {
 			d = append(d, second...)
 			m.component(Descriptor, append(d, testutil.Hex("0001000704b4310110")...))
 			if tc.export {
-				m.component(Export, testutil.Hex("01000200010004"))
+				m.component(Export, testutil.Hex("010002000200010004"))
 			}
 			_, err := Parse(m.zip())
 			if tc.valid && err != nil || !tc.valid && !errors.Is(err, ErrComponent) {
@@ -294,13 +313,11 @@ func TestExceptionTable(t *testing.T) {
 
 func TestInterfaceMethod(t *testing.T) {
 	m := components(2, false)
-	m.component(Class, append(m["Class.cap"][3:], 0x80))
 	d := m["Descriptor.cap"][3:]
-	d[0] = 2
 	info := append([]byte(nil), d[:22]...)
 	// Interface declarations have signatures but do not occupy method blocks.
-	info = append(info, testutil.Hex("01c1000c0000000001004100000004000000000000")...)
-	m.component(Descriptor, append(info, d[22:]...))
+	info = append(info, testutil.Hex("00c1000c0000000001004100000004000000000000")...)
+	m.component(Descriptor, append(info, d[31:]...))
 	if _, err := Parse(m.zip()); err != nil {
 		t.Fatal(err)
 	}

@@ -453,3 +453,65 @@ func TestPutKeyShortLimit(t *testing.T) {
 		t.Fatal(len(c.Data), err)
 	}
 }
+
+// GPCS §11.8.2 and TS 102 226 §§8.2.1.5.0–1. Vary the widths of
+// adjacent AES components, including the optional KID MAC length.
+func FuzzKeySetEncoding(f *testing.F) {
+	f.Add(byte(0), byte(1), []byte{1, 2, 3})
+	f.Add(byte(2), byte(0x11), []byte{0, 1, 2})
+	f.Add(byte(1), byte(0x31), []byte{2, 1, 0})
+	f.Fuzz(func(t *testing.T, selector, version byte, sizes []byte) {
+		if len(sizes) == 0 {
+			return
+		}
+		r := PutKeyRequest{CommandVersion: 1, DEK: keyset.DEK{Version: 1, Key: testKey(t, 3, keyset.AES, 32)}}
+		defer r.DEK.Zero()
+		defer r.Keys.Zero()
+		r.Keys.Version = keyset.KeyVersionNumber(1 + (version-1)%127)
+		count := min(3, len(sizes))
+		for i, size := range sizes[:count] {
+			data := bytes.Repeat([]byte{selector + byte(i)}, 16+8*int(size%3))
+			k, err := keyset.NewKey(byte(i+1), keyset.AES, data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.Keys.Keys = append(r.Keys.Keys, k)
+		}
+		if count >= 2 && (r.Keys.Version <= 15 || r.Keys.Version == 0x11) {
+			r.MACLength = 4 + 4*(selector&1)
+		}
+		c, err := PutKey(r)
+		p2 := byte(1)
+		if count > 1 {
+			p2 |= 0x80
+		}
+		if err != nil || c.P2 != p2 || len(c.Data) < 1 || c.Data[0] != byte(r.Keys.Version) {
+			t.Fatal("PUT KEY header", err)
+		}
+		response := []byte{c.Data[0]}
+		data := c.Data[1:]
+		for _, k := range r.Keys.Keys {
+			enc := (k.Len() + 15) / 16 * 16
+			size := 1 + enc
+			mac := k.ID() == 2 && r.MACLength != 0
+			if mac {
+				size++
+			}
+			if len(data) < size+6 || data[0] != 0x88 || int(data[1]) != size || int(data[2]) != k.Len() || mac && data[size+1] != r.MACLength || data[size+2] != 3 {
+				t.Fatal("component framing")
+			}
+			check := keyset.KCV(data[size+3 : size+6])
+			back, err := r.DEK.Unwrap(k.ID(), k.Type(), k.Len(), data[3:3+enc], check)
+			if err != nil || !bytes.Equal(back.Bytes(), k.Bytes()) {
+				t.Fatal("key order", err)
+			}
+			back.Zero()
+			response = append(response, check[:]...)
+			data = data[size+6:]
+		}
+		reply, err := ParsePutKeyResponse(response)
+		if len(data) != 0 || err != nil || reply.Verify(r.Keys) != nil {
+			t.Fatal("KCV order", err)
+		}
+	})
+}

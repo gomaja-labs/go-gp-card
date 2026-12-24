@@ -7,6 +7,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/gomaja-labs/go-gp-card/internal/cmac"
 	"github.com/gomaja-labs/go-uicc/apdu"
 )
 
@@ -134,6 +135,71 @@ func FuzzSecureCommand(f *testing.F) {
 		want[len(data)] = 0x80
 		if !bytes.Equal(plaintext, want) {
 			t.Fatal("incorrect command padding or counter")
+		}
+	})
+}
+
+// Generate complete responses to exercise both sides of the short APDU
+// boundary with the known session keys. Amendment D review §§6.2.3–7.
+func FuzzEncryptedExchange(f *testing.F) {
+	for i := range vectors {
+		for _, n := range []int{0, 1, 15, 16, 17, 223, 224, 239, 240} {
+			f.Add(byte(i), byte(n), bytes.Repeat([]byte{0x80}, n))
+		}
+	}
+	f.Fuzz(func(t *testing.T, index, selector byte, plain []byte) {
+		if len(plain) > 256 {
+			return
+		}
+		v := vectors[int(index)%len(vectors)]
+		s := active(t, v)
+		block := func(raw string) cipher.Block {
+			k, err := aes.NewCipher(hexBytes(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return k
+		}
+		mac := block(v.mac)
+		auth := hexBytes(v.auth)
+		chain := cmac.Sum(mac, append(make([]byte, 16), auth[:len(auth)-int(v.mode)]...))
+		c := apdu.Command{CLA: 0x80, INS: 0xe8, Data: bytes.Repeat([]byte{selector}, int(selector)%224), Le: 256}
+		wrapped, err := s.Wrap(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := wire(t, wrapped)
+		chain = cmac.Sum(mac, append(chain[:], raw[:len(raw)-1-int(v.mode)]...))
+		if !bytes.Equal(chain[:v.mode], raw[len(raw)-1-int(v.mode):len(raw)-1]) {
+			t.Fatal("command chain")
+		}
+		sw := []apdu.StatusWord{0x9000, 0x6283, 0x6310}[selector%3]
+		var data []byte
+		if len(plain) > 0 {
+			data = make([]byte, (len(plain)/16+1)*16)
+			copy(data, plain)
+			data[len(plain)] = 0x80
+			enc := block(v.enc)
+			iv := make([]byte, 16)
+			iv[0], iv[15] = 0x80, 1
+			enc.Encrypt(iv, iv)
+			cipher.NewCBCEncrypter(enc, iv).CryptBlocks(data, data)
+		}
+		input := append(chain[:], data...)
+		tag := cmac.Sum(block(v.rmac), append(input, sw.SW1(), sw.SW2()))
+		data = append(data, tag[:v.mode]...)
+		saved := bytes.Clone(data)
+		out, err := s.Unwrap(apdu.Response{SW: sw, Data: data})
+		if !bytes.Equal(data, saved) {
+			t.Fatal("changed wire response")
+		}
+		clear(data)
+		if len(data) > 256 {
+			if !errors.Is(err, ErrResponse) || len(out.Data) != 0 {
+				t.Fatal("short response limit", err)
+			}
+		} else if err != nil || out.SW != sw || !bytes.Equal(out.Data, plain) {
+			t.Fatal("response round trip", err)
 		}
 	})
 }

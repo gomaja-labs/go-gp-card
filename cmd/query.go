@@ -247,12 +247,19 @@ func (q StatusQuery) Parse(r apdu.Response) ([]registry.Entry, bool, error) {
 }
 
 func (s Scope) matches(e registry.Entry) bool {
+	// GPCS v2.3.1 §11.4.3.1, tables 11-36–37. A combined P1 may
+	// return both kinds, but each unprojected E3 describes one object.
 	if !e.HasPrivileges {
+		if e.LoadFile != "" || len(e.ImplicitSelection) != 0 {
+			return false
+		}
 		if s == DeletedFiles {
 			return e.State == registry.LogicallyDeleted && e.SecurityDomain == "" && len(e.Modules) == 0
 		}
 		return s&(LoadFiles|Modules) != 0 && e.State == registry.Loaded && (len(e.Modules) == 0 || s&Modules != 0)
 	}
+	// CE is not limited to files here. GPCS v2.2.1 table 11-36 has one
+	// list for every kind, and deployed cards return CE with applications.
 	if len(e.Modules) != 0 {
 		return false
 	}

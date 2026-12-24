@@ -2,6 +2,8 @@ package scp02
 
 import (
 	"bytes"
+	"crypto/cipher"
+	"crypto/des"
 	"errors"
 	"fmt"
 	"testing"
@@ -385,4 +387,54 @@ func FuzzInitializeUpdate(f *testing.F) {
 			}
 		}
 	})
+}
+
+// GPCS v2.3.1 §§E.1.2, E.4.1 and E.5.1.6. The card owns rollover
+// policy. Zero is valid after provisioning, and support above 32767
+// is optional. The host uses both bytes without a signed conversion.
+func TestSequenceBoundaries(t *testing.T) {
+	key := testutil.Sequence(16)
+	block, err := des.NewTripleDESCipher(append(key, key[:8]...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seq := range []uint16{0, 1, 0x7fff, 0x8000, 0xffff} {
+		data := hexBytes(vectors[0].update)
+		hi, lo := byte(seq>>8), byte(seq)
+		data[12], data[13] = hi, lo
+		u, err := ParseInitializeUpdate(data)
+		if err != nil || u.Sequence != seq {
+			t.Fatal(seq, err)
+		}
+		want := make([]byte, 16)
+		copy(want, []byte{1, 0x82, hi, lo})
+		cipher.NewCBCEncrypter(block, make([]byte, 8)).CryptBlocks(want, want)
+		got, err := derive(key, u.Sequence, 0x0182)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatal("S-ENC sequence", seq, err)
+		}
+		clear(got)
+		clear(want)
+	}
+}
+
+func TestSessionKeyErasure(t *testing.T) {
+	v := vectors[1]
+	cfg := config(t, v)
+	defer cfg.Keys.Zero()
+	e := engine{version: cfg.Keys.Version, impl: v.impl, level: cfg.Level, aid: cfg.AID}
+	for i, k := range cfg.Keys.Keys {
+		e.keys[i] = k.Bytes()
+	}
+	static := e.keys
+	if _, err := e.Authenticate(host, hexBytes(v.update)); err != nil {
+		t.Fatal(err)
+	}
+	derived := [][]byte{e.enc, e.mac, e.dek}
+	e.Zero()
+	for i, raw := range append(derived, static[:]...) {
+		if len(raw) != 16 || !bytes.Equal(raw, make([]byte, 16)) {
+			t.Fatalf("key %d retained", i)
+		}
+	}
 }

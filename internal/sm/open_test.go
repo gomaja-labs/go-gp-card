@@ -197,3 +197,47 @@ func TestReservationRechecksStage(t *testing.T) {
 		s.Zero()
 	})
 }
+
+// Zero may cancel an exchange without waiting on the card's reservation.
+// Its eventual reply must not reopen the channel or retain the card.
+func TestZeroDuringTransmit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, e := ready(t, 0)
+		first := true
+		tx := card.NewSession(openTransport(func(ctx context.Context, _ apdu.Command) (apdu.Response, error) {
+			if first {
+				first = false
+				<-ctx.Done()
+			}
+			return ok, nil
+		}), card.Options{})
+		c := apdu.Command{CLA: 0x90, INS: 0xe8, Data: make([]byte, 8)}
+		done := make(chan error, 1)
+		go func() { _, err := s.Transmit(t.Context(), tx, c, 0); done <- err }()
+		synctest.Wait()
+		if first {
+			t.Fatal("transport was not reached")
+		}
+		if _, err := s.Wrap(c); !errors.Is(err, ErrState) {
+			t.Fatal("parallel command", err)
+		}
+		next := make(chan error, 1)
+		go func() { _, err := tx.Transmit(t.Context(), apdu.Status()); next <- err }()
+		synctest.Wait()
+		select {
+		case err := <-next:
+			t.Fatal("second command bypassed reservation", err)
+		default:
+		}
+		s.Zero()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatal("cancel", err)
+		}
+		if err := <-next; err != nil {
+			t.Fatal("reservation release", err)
+		}
+		if _, err := s.Wrap(c); !errors.Is(err, ErrState) || !e.wiped {
+			t.Fatal("channel still active", err)
+		}
+	})
+}

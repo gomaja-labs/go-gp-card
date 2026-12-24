@@ -289,9 +289,16 @@ func (s *Channel) protect(c apdu.Command, limit int) (apdu.Command, error) {
 			return apdu.Command{}, err
 		}
 	}
-	c.Data = bytes.Clone(c.Data)
+	// Own the command before protection. Reserve exactly the checked
+	// space for padding and the MAC, including for a data-free command.
+	if n+s.mac != 0 || c.Data != nil {
+		data := make([]byte, len(c.Data), n+s.mac)
+		copy(data, c.Data)
+		c.Data = data
+	}
 	cmd, err := s.engine.Protect(c)
 	if err != nil {
+		clear(c.Data)
 		s.close()
 		return apdu.Command{}, err
 	}
@@ -373,11 +380,10 @@ func (s *Channel) close() {
 	s.stage = closed
 }
 
-// Pad implements the mandatory 80 octet followed by zeroes up to the
-// next block boundary (GPCS v2.3.1 §§B.1.3, B.2.3).
+// Pad appends the mandatory 80 octet and zeroes to an owned buffer
+// up to the next block boundary (GPCS v2.3.1 §§B.1.3, B.2.3).
 func Pad(input []byte, size int) []byte {
-	dst := make([]byte, len(input)+size-len(input)%size)
-	copy(dst, input)
+	dst := append(input, make([]byte, size-len(input)%size)...)
 	dst[len(input)] = 0x80
 	return dst
 }
