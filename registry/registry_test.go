@@ -116,3 +116,48 @@ func FuzzGetStatus(f *testing.F) {
 		}
 	})
 }
+
+// TS 102 226 V19.0.0 §§8.2.1.3.2.3, 8.2.1.6.1. Zero requests
+// automatic assignment on INSTALL. It is not an assigned identifier.
+func TestAssignedMenuIdentifiers(t *testing.T) {
+	for _, raw := range []string{"e307ea058003010001", "e30aea088006018001028000"} {
+		if _, err := ParseSelected(testutil.Hex(raw)); !errors.Is(err, ErrStatus) {
+			t.Errorf("menu %s: %v", raw, err)
+		}
+	}
+	got, err := ParseSelected(testutil.Hex("e30aea08800601800102ff00"))
+	if err != nil || len(got[0].Menu) != 2 {
+		t.Fatal("framework-assigned IDs", err)
+	}
+}
+
+// Keep the E3 envelope valid as CF repetitions cross BER length boundaries.
+func FuzzStatusTemplate(f *testing.F) {
+	for _, n := range []int{0, 1, 36, 37, 80, 81, 120} {
+		f.Add(byte(7), byte(0x80), bytes.Repeat([]byte{0x42}, n))
+	}
+	f.Fuzz(func(t *testing.T, state, priv byte, raw []byte) {
+		if len(raw) > 256 {
+			return
+		}
+		values := make([]byte, len(raw))
+		fields := []bertlv.TLV{
+			{Tag: 0x4f, Value: []byte("appid")},
+			{Tag: 0x9f70, Value: []byte{state}},
+			{Tag: 0xc5, Value: []byte{priv & 0x9e, 0, 0}},
+		}
+		for i, b := range raw {
+			values[i] = 0x40 | b%20
+			fields = append(fields, bertlv.TLV{Tag: 0xcf, Value: values[i : i+1]})
+		}
+		wire, err := (bertlv.TLV{Tag: 0xe3, Children: fields}).MarshalBinary()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := ParseGetStatus(wire)
+		clear(wire)
+		if err != nil || len(got) != 1 || got[0].AID != "appid" || got[0].State != State(state) || got[0].Privileges != Privileges(priv&0x9e)<<16 || !bytes.Equal(got[0].ImplicitSelection, values) {
+			t.Fatal("template round trip", err)
+		}
+	})
+}

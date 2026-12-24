@@ -14,28 +14,50 @@ type layout struct {
 	image, arrays, arrayBytes, imports, applets, blockCount int
 	poolCount                                               int
 	blocks                                                  [][]byte
-	classes                                                 map[int]bool
+	classes                                                 map[int]classInfo
+	appletPackages                                          [256]bool
+	exportFields                                            map[int]fieldInfo
 	methods                                                 map[location]methodInfo
 	types                                                   map[int][]byte
 	constants                                               []byte
 	typeRefs                                                []int
 }
 type location struct{ block, offset int }
+type classInfo struct {
+	pkg, token                               int
+	isInterface, shareable, public, abstract bool
+}
+type fieldInfo struct{ owner, token int }
 type methodInfo struct {
-	flags, handlers byte
-	signature, end  int
+	flags, handlers, nargs       byte
+	signature, end, owner, token int
+}
+
+// JCVM 3.2 §§6.14.3–4, tables 6-18 and 6-20.
+const (
+	accPublic    = 0x01
+	accProtected = 0x04
+	accStatic    = 0x08
+	accFinal     = 0x10
+	accAbstract  = 0x40
+	accInit      = 0x80
+)
+
+func externallyVisible(flags byte) bool {
+	access := flags & 7
+	return access == accPublic || access == accProtected
 }
 
 func (f *File) parse() error {
-	p := layout{File: f, blockCount: 1, classes: make(map[int]bool), methods: make(map[location]methodInfo)}
+	p := layout{File: f, blockCount: 1, classes: make(map[int]classInfo), methods: make(map[location]methodInfo)}
 	for _, step := range []struct {
 		tag   Tag
 		parse func(*cursor) error
 	}{
 		{Directory, p.directory}, {Import, p.importTable}, {ConstantPool, p.pool},
 		{Class, p.classTable}, {Method, p.methodBlocks}, {StaticField, p.staticFields},
-		{RefLocation, p.references}, {Descriptor, p.descriptors}, {Export, p.exports},
-		{Applet, p.appletTable}, {Debug, p.debug}, {StaticResources, p.staticResources},
+		{RefLocation, p.references}, {Descriptor, p.descriptors}, {Applet, p.appletTable},
+		{Export, p.exports}, {Debug, p.debug}, {StaticResources, p.staticResources},
 	} {
 		if step.tag != Directory && f.components[step.tag] == nil {
 			continue
@@ -120,10 +142,15 @@ func (p *layout) appletTable(r *cursor) error {
 		}
 		seen[id] = true
 		loc := p.location(r)
-		// JCVM 3.2 §§6.6 and 6.9.1 require static install(byte[],short,byte).
+		// Applet.install(byte[],short,byte) is public static and consumes
+		// three words (Java Card API 3.2, JCVM §§6.6, 6.9.1, 6.10.4, 6.14.4).
 		m := p.methods[loc]
-		if m.flags&8 == 0 || !bytes.Equal(p.types[m.signature], []byte{4, 0xb4, 0x31}) {
+		if m.flags&^accFinal != accPublic|accStatic || m.nargs != 3 || !bytes.Equal(p.types[m.signature], []byte{4, 0xb4, 0x31}) {
 			return fmt.Errorf("%w: install method", ErrComponent)
+		}
+		// JCVM 3.2 §1.2: only concrete classes declaring install define an applet package.
+		if owner := p.classes[m.owner]; !owner.abstract {
+			p.appletPackages[owner.pkg] = true
 		}
 		p.Applets = append(p.Applets, AppletInfo{id, byte(loc.block), uint16(loc.offset)})
 	}
@@ -232,7 +259,7 @@ func (p *layout) classTable(r *cursor) error {
 		if flags&0x10 != 0 || remote && (p.Format.Minor < 2 || !p.Extended() && p.Packages[0].Name == "") || isInterface && n == 15 {
 			return ErrComponent
 		}
-		p.classes[off] = isInterface
+		p.classes[off] = classInfo{isInterface: isInterface, shareable: flags&0x40 != 0}
 		if isInterface {
 			r.take(2 * n)
 			if remote {
@@ -394,7 +421,9 @@ func (p *layout) references(r *cursor) error {
 	return nil
 }
 
-// JCVM §6.13. Export class offsets address the Class component.
+// JCVM 3.2 §6.13. Export tables follow Header package order. Only
+// public shareable interfaces can be exported from an applet package.
+// Each class, field and method index is its external token (§§4.3.7.2–4).
 func (p *layout) exports(r *cursor) error {
 	count := 1
 	if p.Extended() {
@@ -403,27 +432,34 @@ func (p *layout) exports(r *cursor) error {
 			return ErrComponent
 		}
 	}
-	for range count {
+	for pkg := range count {
 		classes := r.u1()
 		if classes == 0 {
 			return ErrComponent
 		}
-		for range classes {
-			isInterface, ok := p.classes[r.u2()]
-			if !ok {
+		for token := range classes {
+			off := r.u2()
+			class, ok := p.classes[off]
+			if !ok || !class.public || class.token != token || class.pkg != pkg ||
+				p.appletPackages[pkg] && (!class.isInterface || !class.shareable) {
 				return ErrComponent
 			}
 			fields, methods := r.u1(), r.u1()
-			if isInterface && fields+methods != 0 {
+			if class.isInterface && fields+methods != 0 {
 				return ErrComponent
 			}
-			for range fields {
-				if r.u2() >= p.image {
+			for i := range fields {
+				field, ok := p.exportFields[r.u2()]
+				if !ok || field.owner != off || field.token != i {
 					return ErrComponent
 				}
 			}
-			for range methods {
-				if p.methods[p.location(r)].flags&0x88 == 0 {
+			for i := range methods {
+				m, ok := p.methods[p.location(r)]
+				// Public or protected static methods and constructors only.
+				kind := m.flags & (accStatic | accInit)
+				if !ok || m.owner != off || m.token != i || m.flags&accAbstract != 0 ||
+					!externallyVisible(m.flags) || kind != accStatic && kind != accInit {
 					return ErrComponent
 				}
 			}

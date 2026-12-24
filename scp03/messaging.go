@@ -20,7 +20,15 @@ func (e *engine) sign(c apdu.Command) (apdu.Command, error) {
 		return apdu.Command{}, err
 	}
 	c.CLA |= 4
-	msg := sm.AppendHeader(e.chain[:], c, int(e.mode))
+	// Short commands fit on the stack. Leave space for a three-byte
+	// Lc when Transmit protects a complete chained command.
+	var scratch [aes.BlockSize + 7 + 255]byte
+	msg := scratch[:0]
+	if len(c.Data) > 255 {
+		msg = make([]byte, 0, aes.BlockSize+7+len(c.Data))
+	}
+	msg = append(msg, e.chain[:]...)
+	msg = sm.AppendHeader(msg, c, int(e.mode))
 	msg = append(msg, c.Data...)
 	e.chain = cmac.Sum(key, msg)
 	clear(msg)
@@ -55,7 +63,6 @@ func (e *engine) Protect(c apdu.Command) (apdu.Command, error) {
 				return apdu.Command{}, err
 			}
 			padded := sm.Pad(c.Data, aes.BlockSize)
-			clear(c.Data)
 			cipher.NewCBCEncrypter(key, e.iv(key, false)).CryptBlocks(padded, padded)
 			c.Data = padded
 		}
@@ -89,7 +96,11 @@ func (e *engine) unwrap(r apdu.Response) (apdu.Response, error) {
 	if err != nil {
 		return apdu.Response{}, err
 	}
-	msg := make([]byte, 0, aes.BlockSize+n+2)
+	var scratch [aes.BlockSize + 256 + 2]byte
+	msg := scratch[:0]
+	if n > 256 {
+		msg = make([]byte, 0, aes.BlockSize+n+2)
+	}
 	msg = append(msg, e.chain[:]...)
 	msg = append(msg, r.Data[:n]...)
 	msg = append(msg, r.SW.SW1(), r.SW.SW2())

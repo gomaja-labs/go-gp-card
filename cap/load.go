@@ -26,15 +26,30 @@ type LoadOptions struct {
 
 // LoadFileDataBlock returns the unencapsulated default load image.
 func (f *File) LoadFileDataBlock() []byte { return f.image(false) }
-func (f *File) image(descriptor bool) []byte {
-	var b bytes.Buffer
+
+func (f *File) imageSize(descriptor bool) int {
+	n := 0
 	for _, tag := range order {
-		b.Write(f.components[tag])
+		n += len(f.components[tag])
 	}
 	if descriptor {
-		b.Write(f.components[Descriptor])
+		n += len(f.components[Descriptor])
 	}
-	return b.Bytes()
+	return n
+}
+
+func (f *File) image(descriptor bool) []byte {
+	return f.appendImage(make([]byte, 0, f.imageSize(descriptor)), descriptor)
+}
+
+func (f *File) appendImage(b []byte, descriptor bool) []byte {
+	for _, tag := range order {
+		b = append(b, f.components[tag]...)
+	}
+	if descriptor {
+		b = append(b, f.components[Descriptor]...)
+	}
+	return b
 }
 
 // LFDBHash is the SHA-256 digest required by the corresponding DAP and
@@ -82,7 +97,27 @@ type Block struct {
 
 // Blocks splits the complete default C4 object. Reserve space in the
 // chosen limit for any secure channel padding and authentication tag.
-func (f *File) Blocks(limit int) ([]Block, error) { return Split(f.LFDB(), limit) }
+func (f *File) Blocks(limit int) ([]Block, error) {
+	if limit < 1 || limit > 255 || f.components[Header] == nil {
+		return nil, ErrLoad
+	}
+	// GPCS v2.3.1 §11.6.2.3 table 11-58. A single block sequence
+	// can carry at most 256*255 bytes, so C4 needs at most 82 LL LL.
+	n := f.imageSize(false)
+	header := []byte{0xc4, byte(n)}
+	switch {
+	case n >= 256:
+		header = []byte{0xc4, 0x82, byte(n >> 8), byte(n)}
+	case n >= 128:
+		header = []byte{0xc4, 0x81, byte(n)}
+	}
+	if n+len(header) > 256*limit {
+		return nil, ErrLoad
+	}
+	b := make([]byte, len(header), len(header)+n)
+	copy(b, header)
+	return splitOwned(f.appendImage(b, false), limit), nil
+}
 
 // Split enforces short Lc and sequential block numbers 00–FF
 // (GPCS §§11.1.5, 11.6.2.2). It never wraps a block number.
@@ -90,12 +125,16 @@ func Split(data []byte, limit int) ([]Block, error) {
 	if limit < 1 || limit > 255 || len(data) == 0 || len(data) > 256*limit {
 		return nil, ErrLoad
 	}
-	b := bytes.Clone(data)
+	return splitOwned(bytes.Clone(data), limit), nil
+}
+
+// Each block owns a disjoint capacity-limited part of the private image.
+func splitOwned(b []byte, limit int) []Block {
 	out := make([]Block, 0, (len(b)+limit-1)/limit)
 	for len(b) > 0 {
 		n := min(len(b), limit)
 		out = append(out, Block{Number: byte(len(out)), Last: n == len(b), Data: b[:n:n]})
 		b = b[n:]
 	}
-	return out, nil
+	return out
 }

@@ -57,6 +57,18 @@ func components(minor byte, extended bool) fixture {
 		body[11] = h("0101000100020000000001000900000100040001000000000001ffff04b431")
 		body[12] = h("00010001410100000000")
 	}
+	// Applet packages export only public shareable interfaces (JCVM §6.13).
+	off := byte(len(body[6]))
+	body[6] = append(body[6], 0xc0)
+	body[10][len(body[10])-3] = off
+	index := 0
+	if extended {
+		index = 1
+	}
+	body[11][index] = 2
+	tail := len(body[11]) - 7
+	iface := []byte{0, 0xc1, 0, off, 0, 0, 0, 0, 0}
+	body[11] = bytes.Join([][]byte{body[11][:tail], iface, body[11][tail:]}, nil)
 	body[2] = make([]byte, size)
 	var d []byte
 	for i := 1; i <= count; i++ {
@@ -104,7 +116,7 @@ func (m fixture) zip() []byte {
 	return out.Bytes()
 }
 
-const canonical = "010010decaffed020206010205a0000000010002002100100021000a000b0006000c0004000a00040005001d000900000000000001010004000b01000107a000000062010103000a0106a00000000101000106000c000000800300ff00000000000700040001307a08000a000000000000000000000a0005010002000005000600010180030009000400000000"
+const canonical = "010010decaffed020206010205a0000000010002002100100021000a000b0006000d0004000a000400050026000900000000000001010004000b01000107a000000062010103000a0106a00000000101000106000d000000800300ff0000000000c00700040001307a08000a000000000000000000000a000501000c000005000600010180030009000400000000"
 
 func TestCAP(t *testing.T) {
 	for _, c := range []struct {
@@ -134,10 +146,10 @@ func TestCAP(t *testing.T) {
 				t.Fatalf("LFDB %x", raw)
 			}
 			hash := f.LFDBHash()
-			if fmt.Sprintf("%x", hash) != "be101d38e9e2468acfe2407a54e1b515e3019393ee740cfc54749c5e2cdf0aa0" {
+			if fmt.Sprintf("%x", hash) != "4898b60c1ec7a2cc38c5663063a3b8d25dd5011217719270720f7046965d08d7" {
 				t.Fatalf("hash %x", hash)
 			}
-			if !bytes.Equal(f.LFDB(), append([]byte{0xc4, 0x81, 141}, expected...)) {
+			if !bytes.Equal(f.LFDB(), append([]byte{0xc4, 0x81, 142}, expected...)) {
 				t.Fatal("C4 encoding")
 			}
 			clear(f.Component(Header))
@@ -192,7 +204,7 @@ func TestMalformed(t *testing.T) {
 		func(m fixture) { m["Directory.cap"][4]++ }, func(m fixture) { m["Import.cap"][3] = 2 },
 		func(m fixture) { m["Method.cap"][3] = 10 }, func(m fixture) { m["Class.cap"][5] = 0x10 },
 		func(m fixture) { m["ConstantPool.cap"][5] = 7 }, func(m fixture) { m["StaticField.cap"][4] = 1 },
-		func(m fixture) { m["Descriptor.cap"][3] = 2 }, func(m fixture) { m["Export.cap"][3] = 2 },
+		func(m fixture) { m["Descriptor.cap"][3] = 3 }, func(m fixture) { m["Export.cap"][3] = 2 },
 		func(m fixture) { m["Debug.cap"][3] = 1 }, func(m fixture) { m["RefLocation.cap"][4] = 255 },
 		func(m fixture) { m["header.CAP"] = m["Header.cap"] }, func(m fixture) { m["other/Header.cap"] = m["Header.cap"] },
 		func(m fixture) { m["../Header.cap"] = m["Header.cap"] }, func(m fixture) { m["Unknown.cap"] = []byte{127, 0, 1, 0} },
@@ -216,6 +228,8 @@ func TestMalformed(t *testing.T) {
 func FuzzCAP(f *testing.F) {
 	f.Add(components(2, false).zip())
 	f.Add(components(3, true).zip())
+	f.Add(fixture{}.zip())
+	f.Add(fixture{"Header.cap": components(2, false)["Header.cap"]}.zip())
 	f.Add([]byte("PK"))
 	f.Fuzz(func(t *testing.T, b []byte) {
 		file, err := Parse(b)
@@ -325,6 +339,13 @@ func TestArchiveZip64Directory(t *testing.T) {
 	}
 	if _, err := Parse(archive()); err != nil {
 		t.Fatal(err)
+	}
+	for _, field := range []int{4, 16, 20, 24, 48} {
+		record[field]++
+		if _, err := Parse(archive()); !errors.Is(err, zip.ErrFormat) {
+			t.Errorf("inconsistent ZIP64 field %d: %v", field, err)
+		}
+		record[field]--
 	}
 	le.PutUint64(record[32:], 1<<16+le.Uint64(record[32:]))
 	if _, err := Parse(archive()); !errors.Is(err, ErrLimit) {

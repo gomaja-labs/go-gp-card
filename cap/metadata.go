@@ -17,27 +17,46 @@ func (p *layout) descriptors(r *cursor) error {
 		}
 	}
 	seen := make(map[int]bool)
-	for range count {
+	for pkg := range count {
 		classes := r.u1()
 		for range classes {
-			r.u1()
+			token := r.u1()
 			flags, off := r.u1(), r.u2()
-			isInterface, ok := p.classes[off]
-			if !ok || flags&^0xd1 != 0 || seen[off] || isInterface != (flags&0x40 != 0) {
+			class, ok := p.classes[off]
+			if !ok || flags&^0xd1 != 0 || seen[off] || class.isInterface != (flags&0x40 != 0) {
 				return ErrComponent
 			}
 			seen[off] = true
+			class.pkg, class.token, class.public, class.abstract = pkg, token, flags&accPublic != 0, flags&0x80 != 0
+			p.classes[off] = class
 			interfaces, fields, methods := r.u1(), r.u2(), r.u2()
+			// JCVM 3.2 §6.14.2. Interface descriptors do not declare
+			// implemented interfaces; static final constant fields may appear.
+			if class.isInterface && interfaces != 0 {
+				return ErrComponent
+			}
 			r.take(interfaces * 2)
 			for range fields {
-				r.u1()
-				if r.u1()&^0x1f != 0 {
+				token, flags := r.u1(), byte(r.u1())
+				if flags&^0x1f != 0 {
 					return ErrComponent
 				}
-				r.take(3)
+				ref := r.take(3)
 				typ := r.u2()
 				if r.bad {
 					return ErrComponent
+				}
+				// JCVM §§6.8.3, 6.13 and 6.14.3. Match exports to
+				// internal field starts, not arbitrary static image bytes.
+				if flags&accStatic != 0 && externallyVisible(flags) {
+					pos := int(binary.BigEndian.Uint16(ref[1:]))
+					if _, exists := p.exportFields[pos]; exists || ref[0] != 0 || pos >= p.image {
+						return ErrComponent
+					}
+					if p.exportFields == nil {
+						p.exportFields = make(map[int]fieldInfo)
+					}
+					p.exportFields[pos] = fieldInfo{off, token}
 				}
 				if typ&0x8000 != 0 {
 					if typ < 0x8002 || typ > 0x8005 {
@@ -48,7 +67,7 @@ func (p *layout) descriptors(r *cursor) error {
 				}
 			}
 			for range methods {
-				if err := p.descriptor(r, isInterface); err != nil {
+				if err := p.descriptor(r, off, class.isInterface); err != nil {
 					return err
 				}
 			}
@@ -80,8 +99,8 @@ func (p *layout) descriptors(r *cursor) error {
 	return p.links()
 }
 
-func (p *layout) descriptor(r *cursor, isInterface bool) error {
-	r.u1()
+func (p *layout) descriptor(r *cursor, owner int, isInterface bool) error {
+	token := r.u1()
 	flags := byte(r.u1())
 	loc := p.location(r)
 	typ := r.u2()
@@ -125,7 +144,12 @@ func (p *layout) descriptor(r *cursor, isInterface bool) error {
 			return ErrComponent
 		}
 	}
-	p.methods[loc] = methodInfo{flags, byte(handlers), typ, end}
+	// JCVM 3.2 §6.10.4 stores nargs in a nibble or a full byte.
+	nargs := b[loc.offset+1] >> 4
+	if size == 4 {
+		nargs = b[loc.offset+2]
+	}
+	p.methods[loc] = methodInfo{flags: flags, handlers: byte(handlers), nargs: nargs, signature: typ, end: end, owner: owner, token: token}
 	return nil
 }
 
@@ -215,8 +239,8 @@ func (p *layout) debug(r *cursor) error {
 func (p *layout) debugClass(r *cursor, strings int) error {
 	name, flags, off := r.u2(), r.u2(), r.u2()
 	super, source := r.u2(), r.u2()
-	isInterface, ok := p.classes[off]
-	if !ok || flags&^0xe31 != 0 || isInterface != (flags&0x200 != 0) || name >= strings || super >= strings || source >= strings {
+	class, ok := p.classes[off]
+	if !ok || flags&^0xe31 != 0 || class.isInterface != (flags&0x200 != 0) || name >= strings || super >= strings || source >= strings {
 		return ErrComponent
 	}
 	interfaces, fields, methods := r.u1(), r.u2(), r.u2()

@@ -286,3 +286,25 @@ func FuzzInstall(f *testing.F) {
 		}
 	})
 }
+
+// GPCS v2.3.1 §11.4.3.1 tables 11-36 and 11-37. A full record must
+// have one kind even if multiple kinds were requested.
+func TestStatusRecordKind(t *testing.T) {
+	for _, raw := range []string{
+		"e30e4f05a0000000039f700101cf0181",
+		"e3124f05a0000000039f700101c405a000000001",
+	} {
+		q := StatusQuery{Scope: Applications | LoadFiles}
+		r := apdu.Response{SW: 0x6310, Data: testutil.Hex(raw)}
+		if entries, more, err := q.Parse(r); !errors.Is(err, registry.ErrStatus) || entries != nil || more {
+			t.Errorf("mixed record %s: %v", raw, err)
+		}
+	}
+	// Deployed cards (GPCS v2.2.1 table 11-36) return tag CE on ISD/application records.
+	isd := StatusQuery{Scope: Issuer}
+	entries, more, err := isd.Parse(apdu.Response{SW: 0x9000, Data: testutil.Hex(
+		"e32a4f08a0000001510000009f700107c5039efe80c407a0000000620001ce020100cc08a000000151000000")})
+	if err != nil || more || len(entries) != 1 || !bytes.Equal(entries[0].Version, []byte{1, 0}) {
+		t.Fatalf("ISD record with CE version: %+v, more=%v, err=%v", entries, more, err)
+	}
+}

@@ -57,16 +57,35 @@ func ParseSelected(data []byte) ([]Entry, error) {
 		if x.Tag != 0xe3 {
 			return nil, ErrStatus
 		}
-		seen := make(map[bertlv.Tag]bool)
+		// 84 and CF can repeat, as can unrecognized proprietary tags.
+		// Size the two ordered lists once per E3 (GPCS §11.4.3.1).
+		modules, selections := 0, 0
 		for _, v := range x.Children {
-			if seen[v.Tag] {
-				return nil, fmt.Errorf("%w: repeated tag %X", ErrStatus, v.Tag)
+			switch v.Tag {
+			case 0x84:
+				modules++
+			case 0xcf:
+				selections++
+			}
+		}
+		if modules != 0 {
+			entries[i].Modules = make([]aid.AID, 0, modules)
+		}
+		if selections != 0 {
+			entries[i].ImplicitSelection = make([]byte, 0, selections)
+		}
+		var seen [256]bool
+		for _, v := range x.Children {
+			switch v.Tag {
+			case 0x4f, 0x9f70, 0xc5, 0xc4, 0xcc, 0xce, 0xea:
+				// The seven singleton tags have distinct final octets.
+				if seen[byte(v.Tag)] {
+					return nil, fmt.Errorf("%w: repeated tag %X", ErrStatus, v.Tag)
+				}
+				seen[byte(v.Tag)] = true
 			}
 			if err := entries[i].read(v); err != nil {
 				return nil, fmt.Errorf("%w: entry %d tag %X: %w", ErrStatus, i, v.Tag, err)
-			}
-			if v.Tag == 0x4f || v.Tag == 0x9f70 || v.Tag == 0xc5 || v.Tag == 0xc4 || v.Tag == 0xcc || v.Tag == 0xce || v.Tag == 0xea {
-				seen[v.Tag] = true
 			}
 		}
 	}
@@ -129,10 +148,20 @@ func (e *Entry) readMenu(v bertlv.TLV) error {
 			return ErrStatus
 		}
 		e.HasMenu = true
+		// TS 102 226 §§8.2.1.3.2.3 and 8.2.1.6.1. The zero request
+		// on INSTALL becomes a distinct identifier in 128..255.
+		var assigned [256]bool
+		if len(item.Value) > 255*3 {
+			return ErrStatus
+		}
+		if len(item.Value) != 0 {
+			e.Menu = make([]MenuEntry, 0, len(item.Value)/3)
+		}
 		for b := item.Value; len(b) > 0; b = b[3:] {
-			if b[2] > 1 {
+			if b[1] == 0 || assigned[b[1]] || b[2] > 1 {
 				return ErrStatus
 			}
+			assigned[b[1]] = true
 			e.Menu = append(e.Menu, MenuEntry{b[0], b[1], b[2] != 0})
 		}
 	}

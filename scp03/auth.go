@@ -44,6 +44,11 @@ func ParseInitializeUpdate(data []byte) (Update, error) {
 	if len(data) != n {
 		return Update{}, ErrResponse
 	}
+	// Amendment D review v1.1.2.6 §6.2.2.1. Zero is the reset value.
+	// The card increments before generating even the first challenge.
+	if n != end && [3]byte(data[end:]) == [3]byte{} {
+		return Update{}, ErrResponse
+	}
 	return Update{
 		Diversification: [10]byte(data[:10]), Version: keyset.KeyVersionNumber(data[10]),
 		Implementation: i, Mode: mode,
